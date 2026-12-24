@@ -111,3 +111,10 @@ async def test_removing_an_entry_also_prunes_orphaned_locks(hass):
     fresh = LockStateStore(hass)
     assert await fresh.async_get(9) == {}
     assert await fresh.async_get(1) == {"ble_key": "secret-1"}
+
+
+async def test_the_file_is_private(hass):
+    """It holds the keys that open the locks."""
+    with patch("custom_components.ttlock.store.Store") as store:
+        LockStateStore(hass)
+    assert store.call_args.kwargs["private"] is True

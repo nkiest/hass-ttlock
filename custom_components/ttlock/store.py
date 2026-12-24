@@ -40,7 +40,7 @@ class LockStateStore:
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize, wrapping a Store that's only actually read on first use."""
         self._store: Store[dict[str, dict[str, Any]]] = Store(
-            hass, STORAGE_VERSION, STORAGE_KEY
+            hass, STORAGE_VERSION, STORAGE_KEY, private=True
         )
         self._data: dict[str, dict[str, Any]] | None = None
 
