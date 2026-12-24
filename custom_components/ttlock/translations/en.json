@@ -146,6 +146,9 @@
     "no_transport_to_unlock": {
       "message": "Nothing can unlock {name} now. The cloud is off, and neither Bluetooth nor the WiFi proxy can reach it."
     },
+    "unlock_too_late": {
+      "message": "This unlock of {name} was given up: an earlier command took too long."
+    },
     "lock_failed": {
       "message": "{name} did not lock. Every transport tried failed ({transports})."
     },

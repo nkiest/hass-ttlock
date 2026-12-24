@@ -122,7 +122,7 @@ The options form refuses these combinations:
 
 ### Transport order
 
-Lock and unlock try each route that is available now, in your order. They stop at the first route that succeeds. If a route fails, they try the next route.
+Lock and unlock try each route that is available now, in your order. They stop at the first route that succeeds. If a route fails, they try the next route. Commands for one lock run one after another. An unlock that failed on one route isn't tried on the next if you have asked for a lock since, and an unlock that has waited 60 seconds for its turn fails with an error.
 
 - Bluetooth is available when **Control locks over Bluetooth** is on and the lock is in range.
 - The WiFi proxy is available when Home Assistant has taken the lock over. It is also available when a lock that was taken over recently is reconnecting. Home Assistant then waits up to 20 seconds for the lock to come back.

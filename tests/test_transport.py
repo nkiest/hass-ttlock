@@ -135,6 +135,174 @@ async def test_skips_unavailable_and_uses_wifi_local(coordinator, monkeypatch):
     assert coordinator.data.locked is True
 
 
+async def test_a_failed_unlock_stops_once_a_lock_has_been_asked_for(
+    coordinator, monkeypatch
+):
+    """The lock goes out sooner, and no cloud unlock is left on its way."""
+    _set_available(monkeypatch, ble=True, wifi=False, cloud=True)
+    mocks = _stub_actions(monkeypatch, coordinator)
+    unlocking, fail = asyncio.Event(), asyncio.Event()
+    bolt = []
+
+    async def ble(*, unlock):
+        if unlock:
+            unlocking.set()
+            await fail.wait()
+            raise TimeoutError
+        bolt.append("lock")
+        return True
+
+    mocks[TRANSPORT_BLE].side_effect = ble
+    unlock = asyncio.create_task(coordinator.unlock())
+    await unlocking.wait()
+    lock = asyncio.create_task(coordinator.lock())
+    await asyncio.sleep(0)
+    fail.set()
+
+    with pytest.raises(HomeAssistantError):
+        await unlock
+    await lock
+
+    assert bolt == ["lock"]
+    mocks[TRANSPORT_CLOUD].assert_not_awaited()
+    assert coordinator.data.locked is True
+    assert coordinator.data.action_pending is False
+
+
+async def test_a_lock_waits_for_the_unlock_before_it(coordinator, monkeypatch):
+    """An unlock on its way through a slow cloud must not land after the lock."""
+    _set_available(monkeypatch, ble=True, wifi=False, cloud=True)
+    mocks = _stub_actions(monkeypatch, coordinator)
+    sent, arrive = asyncio.Event(), asyncio.Event()
+    bolt = []
+
+    async def ble(*, unlock):
+        if unlock:
+            raise TimeoutError
+        bolt.append("lock")
+        return True
+
+    async def cloud(*, unlock):
+        sent.set()
+        await arrive.wait()
+        bolt.append("unlock")
+        return True
+
+    mocks[TRANSPORT_BLE].side_effect = ble
+    mocks[TRANSPORT_CLOUD].side_effect = cloud
+    unlock = asyncio.create_task(coordinator.unlock())
+    await sent.wait()
+    lock = asyncio.create_task(coordinator.lock())
+    await asyncio.sleep(0)
+    assert bolt == []
+    arrive.set()
+    await asyncio.gather(unlock, lock)
+
+    assert bolt == ["unlock", "lock"]
+    assert coordinator.data.locked is True
+
+
+async def test_a_lock_that_fails_on_a_transport_tries_the_next(
+    coordinator, monkeypatch
+):
+    _set_available(monkeypatch, ble=True, wifi=False, cloud=True)
+    mocks = _stub_actions(monkeypatch, coordinator)
+    mocks[TRANSPORT_BLE].side_effect = TimeoutError
+
+    await coordinator.lock()
+
+    mocks[TRANSPORT_CLOUD].assert_awaited_once_with(unlock=False)
+    assert coordinator.data.locked is True
+
+
+async def test_a_lock_does_not_give_way_to_an_unlock(coordinator, monkeypatch):
+    """The unlock behind it can still fail, and the door would stay open."""
+    _set_available(monkeypatch, ble=True, wifi=False, cloud=True)
+    mocks = _stub_actions(monkeypatch, coordinator)
+    locking, fail = asyncio.Event(), asyncio.Event()
+
+    async def ble(*, unlock):
+        locking.set()
+        await fail.wait()
+        raise TimeoutError
+
+    async def cloud(*, unlock):
+        return not unlock
+
+    mocks[TRANSPORT_BLE].side_effect = ble
+    mocks[TRANSPORT_CLOUD].side_effect = cloud
+    lock = asyncio.create_task(coordinator.lock())
+    await locking.wait()
+    unlock = asyncio.create_task(coordinator.unlock())
+    await asyncio.sleep(0)
+    fail.set()
+    await lock
+    with pytest.raises(HomeAssistantError):
+        await unlock
+
+    assert mocks[TRANSPORT_CLOUD].await_args_list[0].kwargs == {"unlock": False}
+    assert coordinator.data.locked is True
+
+
+@pytest.mark.parametrize("newer", ["another unlock", "a cancelled lock"])
+async def test_an_unlock_goes_on_when_no_lock_is_waiting(
+    coordinator, monkeypatch, newer
+):
+    _set_available(monkeypatch, ble=True, wifi=False, cloud=True)
+    mocks = _stub_actions(monkeypatch, coordinator)
+    unlocking, fail = asyncio.Event(), asyncio.Event()
+
+    async def ble(*, unlock):
+        unlocking.set()
+        await fail.wait()
+        raise TimeoutError
+
+    mocks[TRANSPORT_BLE].side_effect = ble
+    first = asyncio.create_task(coordinator.unlock())
+    await unlocking.wait()
+    if newer == "another unlock":
+        second = asyncio.create_task(coordinator.unlock())
+    else:
+        second = asyncio.create_task(coordinator.lock())
+    await asyncio.sleep(0)
+    if newer == "a cancelled lock":
+        second.cancel()
+    fail.set()
+    await first
+    await asyncio.gather(second, return_exceptions=True)
+
+    assert mocks[TRANSPORT_CLOUD].await_args_list[0].kwargs == {"unlock": True}
+
+
+async def test_an_unlock_gives_up_waiting_but_a_lock_does_not(coordinator, monkeypatch):
+    """A door must not open long after anyone expected it to."""
+    monkeypatch.setattr(coord_mod, "UNLOCK_MAX_WAIT", 0.01)
+    _set_available(monkeypatch, ble=False, wifi=False, cloud=True)
+    mocks = _stub_actions(monkeypatch, coordinator)
+    sent, arrive = asyncio.Event(), asyncio.Event()
+
+    async def cloud(*, unlock):
+        sent.set()
+        await arrive.wait()
+        return True
+
+    mocks[TRANSPORT_CLOUD].side_effect = cloud
+    first = asyncio.create_task(coordinator.lock())
+    await sent.wait()
+    second = asyncio.create_task(coordinator.lock())
+    with pytest.raises(HomeAssistantError) as raised:
+        async with asyncio.timeout(1):
+            await coordinator.unlock()
+    arrive.set()
+    await asyncio.gather(first, second)
+
+    assert raised.value.translation_key == "unlock_too_late"
+    assert [call.kwargs for call in mocks[TRANSPORT_CLOUD].await_args_list] == [
+        {"unlock": False},
+        {"unlock": False},
+    ]
+
+
 async def test_falls_through_when_a_transport_fails(coordinator, monkeypatch):
     _set_available(monkeypatch, ble=True, wifi=True, cloud=True)
     # BLE is available but declines; wifi_local then succeeds.

@@ -230,6 +230,10 @@ REVERIFY_GRACE = 2
 # the lock reports its events on it.
 LOCAL_REFRESH_INTERVAL = timedelta(minutes=5)
 
+# An unlock that has waited this many seconds for earlier lock/unlock commands
+# is given up.
+UNLOCK_MAX_WAIT = 60.0
+
 # TTLock's doorSensor/query can't distinguish "no sensor paired" from a
 # transient failure (see api.get_sensor), so a lock only counts as confirmed
 # absent after this many consecutive failed checks - see
@@ -590,6 +594,10 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         # of); a read holds it only while it has a Bluetooth session open, and
         # gives it up at its next command when a lock/unlock is waiting.
         self._local_lock = asyncio.Lock()
+        # One lock/unlock at a time, from the first transport to the last; and
+        # whether each one running or waiting is an unlock (see `_async_drive`).
+        self._drive_lock = asyncio.Lock()
+        self._drives: dict[object, bool] = {}
         # One admin op at a time, on any transport; lock/unlock never takes it.
         # A read gives it up at its next command when a write is waiting, and
         # a background read also when a read is waiting.
@@ -2407,6 +2415,34 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         await self._async_drive(unlock=True)
 
     async def _async_drive(self, *, unlock: bool) -> None:
+        """Lock or unlock, once every earlier lock/unlock is finished.
+
+        Without the wait, an unlock still on its way through a slow cloud could
+        land after a lock given later, and leave the door open. An unlock whose
+        turn doesn't come within UNLOCK_MAX_WAIT is given up, not to open the
+        door long after it was asked for; a lock waits for its turn as long as
+        it takes.
+        """
+        me = object()
+        self._drives[me] = unlock
+        try:
+            try:
+                async with asyncio.timeout(UNLOCK_MAX_WAIT if unlock else None):
+                    await self._drive_lock.acquire()
+            except TimeoutError:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="unlock_too_late",
+                    translation_placeholders={"name": self.data.name},
+                ) from None
+            try:
+                await self._async_drive_in_turn(unlock=unlock)
+            finally:
+                self._drive_lock.release()
+        finally:
+            del self._drives[me]
+
+    async def _async_drive_in_turn(self, *, unlock: bool) -> None:
         """Try each configured, available transport in order; first success wins.
 
         Availability is decided per transport right now - BLE (control enabled
@@ -2416,11 +2452,21 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         declining or by raising, is logged and the next is tried. If nothing is
         available, or everything tried failed, it raises so an automation never
         takes a failed lock or unlock for a done one.
+
+        An unlock that has failed on a transport stops there if a lock is
+        waiting. A lock never gives way: the unlock behind it could still fail,
+        and leave the door open.
         """
         action = "unlock" if unlock else "lock"
         with lock_action(self):
             tried: list[str] = []
             for transport in self._transport_order:
+                if tried and unlock and False in self._drives.values():
+                    _LOGGER.debug(
+                        "Not retrying the unlock of lock %s: a lock was asked for since",
+                        self.lock_id,
+                    )
+                    break
                 attempt = self._transport_attempt(transport, unlock=unlock)
                 if attempt is None:
                     continue
