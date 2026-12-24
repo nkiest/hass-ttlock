@@ -232,12 +232,15 @@ async def async_connect(
 
 
 async def async_disconnect(client: BleakClient, name: str) -> None:
-    """Close the connection, never raising - there is nothing left to do about it."""
-    from bleak_retry_connector import BleakError  # noqa: PLC0415
+    """Close the connection, never raising - there is nothing left to do about it.
 
+    Not only BleakError: an ESPHome proxy or BlueZ that doesn't confirm in time
+    raises the builtin TimeoutError. Any error let out would turn a command the
+    lock has already carried out into a failed one, to be sent again.
+    """
     try:
         await client.disconnect()
-    except BleakError as err:
+    except Exception as err:  # noqa: BLE001 - see above
         _LOGGER.debug("Disconnecting from %s failed: %s", name, err)
 
 
@@ -272,18 +275,16 @@ class LockSession:
 
         try:
             await self._client.start_notify(NOTIFY_UUID, self._notification)
-        except BleakError as err:
+        except (BleakError, TimeoutError) as err:
             raise BleConnectionError(
                 f"Could not subscribe to notifications from {self._name}: {err}"
             ) from err
 
     async def stop(self) -> None:
-        """Unsubscribe, never raising."""
-        from bleak_retry_connector import BleakError  # noqa: PLC0415
-
+        """Unsubscribe, never raising (see `async_disconnect`)."""
         try:
             await self._client.stop_notify(NOTIFY_UUID)
-        except BleakError as err:
+        except Exception as err:  # noqa: BLE001 - see `async_disconnect`
             _LOGGER.debug("Unsubscribing from %s failed: %s", self._name, err)
 
     async def execute(
@@ -374,8 +375,10 @@ async def async_command_session(
         await session.start()
         yield session
     finally:
-        await session.stop()
-        await async_disconnect(client, name)
+        try:
+            await session.stop()
+        finally:
+            await async_disconnect(client, name)
 
 
 async def async_read_status(

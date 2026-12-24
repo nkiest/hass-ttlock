@@ -2012,3 +2012,28 @@ async def test_a_ready_takeover_reads_unknown_settings_soon(
     coordinator.async_wifi_local_changed()  # all known (no tamper or passage)
     await hass.async_block_till_done()
     refresh.assert_awaited_once()
+
+
+async def test_a_done_bluetooth_unlock_is_not_repeated_over_the_cloud(
+    hass, api, mock_bluetooth, monkeypatch, speaking_lock, aes_key
+):
+    """The lock unlocked; only closing the connection timed out."""
+    coord = _ble_coordinator(hass, api, monkeypatch)
+    speaking_lock.answer(
+        Command.RESPONSE,
+        bytes([Command.CHECK_USER_TIME, 0x01, 0, 0, 0x03, 0xE8]),
+        key=aes_key,
+        to=Command.CHECK_USER_TIME,
+    )
+    speaking_lock.answer(
+        Command.RESPONSE, bytes([Command.UNLOCK, 0x01]), key=aes_key, to=Command.UNLOCK
+    )
+    speaking_lock.gatt.disconnect_error = TimeoutError()
+    cloud = AsyncMock(return_value=True)
+    monkeypatch.setattr(coord.api, "unlock", cloud)
+
+    await coord.unlock()
+    coord._cancel_auto_lock()
+
+    cloud.assert_not_awaited()
+    assert coord.last_transport == TRANSPORT_BLE

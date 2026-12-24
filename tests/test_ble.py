@@ -12,6 +12,7 @@ mock_gatt does the same for the connection: it answers establish_connection
 with a recorder that plays the lock's side of the GATT conversation.
 """
 
+import asyncio
 from datetime import timedelta
 from typing import get_type_hints
 from unittest.mock import AsyncMock, patch
@@ -369,13 +370,25 @@ class TestAsyncCommandSession:
             async with async_command_session(hass, LOCK_MAC, LOCK_NAME, lock_version):
                 raise RuntimeError("body")
 
+    @pytest.mark.parametrize(
+        "error", [BleakError("gone"), TimeoutError(), OSError("gone")]
+    )
     async def test_a_failed_disconnect_alone_is_fine(
-        self, hass, mock_bluetooth, speaking_lock, lock_version
+        self, hass, mock_bluetooth, speaking_lock, lock_version, error
     ):
-        speaking_lock.gatt.disconnect_error = BleakError("gone")
+        speaking_lock.gatt.disconnect_error = error
 
         async with async_command_session(hass, LOCK_MAC, LOCK_NAME, lock_version):
             pass
+
+    async def test_disconnects_when_unsubscribing_is_cancelled(
+        self, hass, mock_bluetooth, speaking_lock, lock_version
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            async with async_command_session(hass, LOCK_MAC, LOCK_NAME, lock_version):
+                speaking_lock.gatt.notify_error = asyncio.CancelledError()
+
+        assert speaking_lock.gatt.disconnects == 1
 
     async def test_a_refused_connection_names_the_lock(
         self, hass, mock_bluetooth, mock_gatt, lock_version
@@ -503,10 +516,11 @@ class TestLockSession:
             with pytest.raises(BleConnectionError, match="dropped"):
                 await lock.execute(Command.SEARCH_DEVICE_FEATURE, encrypted=False)
 
+    @pytest.mark.parametrize("error", [BleakError("no notify"), TimeoutError()])
     async def test_a_refused_subscription_is_a_connection_error(
-        self, session, speaking_lock
+        self, session, speaking_lock, error
     ):
-        speaking_lock.gatt.notify_error = BleakError("no notify")
+        speaking_lock.gatt.notify_error = error
 
         with pytest.raises(BleConnectionError, match="subscribe"):
             async with session:
@@ -521,10 +535,11 @@ class TestLockSession:
 
         assert speaking_lock.gatt.notify_stops == [NOTIFY_UUID]
 
-    async def test_a_failed_unsubscribe_is_fine(self, session, speaking_lock):
+    @pytest.mark.parametrize("error", [BleakError("gone"), TimeoutError()])
+    async def test_a_failed_unsubscribe_is_fine(self, session, speaking_lock, error):
         async with session as lock:
             await lock.execute(Command.SEARCH_DEVICE_FEATURE, encrypted=False)
-            speaking_lock.gatt.notify_error = BleakError("gone")
+            speaking_lock.gatt.notify_error = error
 
 
 class TestLockSessionEncryption:
